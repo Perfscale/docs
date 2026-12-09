@@ -14,6 +14,38 @@ order: 21
 транспортные ошибки и таймауты считаются неудачными запросами в
 `http_req_failed`.
 
+## Версии HTTP
+
+По умолчанию используется HTTP/1.1. Другую версию можно выбрать параметром `version` HTTP-шага:
+
+```yaml
+steps:
+  - name: h2-tls
+    use: std/http@v1
+    with:
+      url: https://target:8443/api
+      version: http2
+
+  - name: h2-plaintext
+    use: std/http@v1
+    with:
+      url: http://target:8080/api
+      version: http2-prior
+
+  - name: h3
+    use: std/http@v1
+    with:
+      url: https://target:8443/api
+      version: http3
+```
+
+- `http1` и `http1.1` используют HTTP/1.1 поверх TCP.
+- `http2` согласовывает HTTP/2 через TLS ALPN.
+- `http2-prior` отправляет HTTP/2 напрямую поверх TCP без TLS и HTTP/1.1 Upgrade. Сервер должен поддерживать prior-knowledge HTTP/2.
+- `http3` использует HTTP/3 поверх QUIC и требует нативную сборку Perfscale и HTTPS-сервер с включённым HTTP/3. Multipart-загрузки, автоматические redirects и WASM-хосты не поддерживаются.
+
+Для каждой версии используется собственный пул соединений. Соединения HTTP/2 и HTTP/3 переиспользуются между итерациями и, как HTTP/1.1, работают с `pool` и `source_ips`.
+
 ## Пулы соединений
 
 `pool: per-vu` (по умолчанию) привязывает каждый VU к одному шарду
