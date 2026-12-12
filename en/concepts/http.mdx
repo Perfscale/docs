@@ -89,6 +89,17 @@ Add `body_contains`, `outputs:` or a reader of `__last__` and the full
 response (body and headers) is kept again. The step's metrics are the same
 in both modes.
 
+To keep every response while debugging, set `keep_response_body: true` in
+the run config, or run once with `perfscale run --keep-response-body`. It
+costs throughput, so leave it off for load runs.
+
+```yaml
+# config.yaml
+vus: 1
+duration: 30s
+keep_response_body: true
+```
+
 ```yaml
 steps:
   - name: health                 # body discarded: only status is checked
