@@ -44,7 +44,70 @@ steps:
 - `http2-prior` sends HTTP/2 directly over plaintext TCP without an HTTP/1.1 upgrade. The server must support prior-knowledge HTTP/2.
 - `http3` uses HTTP/3 over QUIC and requires a native Perfscale build and an HTTPS server with HTTP/3 enabled. It does not support WASM hosts.
 
-Each version has its own connection pool. HTTP/2 and HTTP/3 connections are reused across iterations and work with `pool` and `source_ips` just like HTTP/1.1.
+### Connections per version
+
+| Version | `pool: per-vu` (default) | `pool: dedicated` | `pool: shared` |
+|---|---|---|---|
+| `http1` | keep-alive connections from the VU's shard | the VU's own client | one process-wide client |
+| `http2`, `http2-prior` | **one HTTP/2 connection per VU and origin** | one per VU | all VUs multiplexed on one connection |
+| `http3` | one QUIC connection per shard, multiplexed | one per VU | one per process |
+
+A VU is one client, so on HTTP/2 it holds its own connection, as a browser
+or a mobile app would, and as h2load / oha do with `-c`. The connection is
+reused across iterations and closed when the VU exits. Use `pool: shared` to
+model many users behind one multiplexed connection (for example, a
+backend-for-frontend talking to an API).
+
+An `http2` origin that does not negotiate `h2` over ALPN is served over
+HTTP/1.1, so a mixed fleet behind one URL keeps working.
+
+All versions work with `source_ips`.
+
+### Redirects
+
+Every version follows redirects automatically, up to 10 hops:
+
+- `303 See Other` becomes a body-less `GET` (except for `HEAD`); `301` / `302`
+  turn a `POST` into a `GET`; `307` / `308` keep the method and body.
+- When a redirect leaves the original host or port, `Authorization`,
+  `Cookie`, `Proxy-Authorization` and `WWW-Authenticate` are dropped.
+
+## Response bodies
+
+When nothing reads a response body, perfscale reads it off the socket (so
+keep-alive and the size cap still work) but does not keep, decode or copy it,
+the effect of k6's `discardResponseBodies` without opting in. A step gets this
+automatically when:
+
+- it has no `outputs:`;
+- its inline `check:`, if any, looks only at `status` and `duration_ms_lt`;
+- no step in the test reads `__last__` and there is no standalone
+  `std/check` step;
+- `http_debug` is off.
+
+Add `body_contains`, `outputs:` or a reader of `__last__` and the full
+response (body and headers) is kept again. The step's metrics are the same
+in both modes.
+
+```yaml
+steps:
+  - name: health                 # body discarded: only status is checked
+    use: std/http@v1
+    with:
+      url: https://target/health
+      version: http2
+    check:
+      status: 200
+
+  - name: order                  # body kept: check and outputs read it
+    use: std/http@v1
+    with:
+      url: https://target/orders/42
+    check:
+      status: 200
+      body_contains: '"id":42'
+    outputs: order
+```
 
 ## Connection pooling
 
