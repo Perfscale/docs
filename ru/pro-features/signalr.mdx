@@ -1,0 +1,157 @@
+---
+title: SignalR
+description: Нагрузочное тестирование ASP.NET Core SignalR — соединения VU, конкурентные вызовы, broadcasts, server streaming и reconnect
+section: Pro-возможности
+sectionOrder: 3
+order: 7
+---
+
+## Обзор
+
+perfscale нагружает хабы **SignalR** в ASP.NET Core через WebSockets и JSON-протокол хаба. Движок выполняет negotiate и handshake, сопоставляет вызовы с ответами, обрабатывает keep-alive, server streaming и graceful close. Методы хаба описываются в YAML, а не вручную собираются в кадры WebSocket.
+
+SignalR — **платная** возможность (планы Scale и Enterprise). Тесты с действиями `pro/signalr*` отклоняются при создании для тенантов на плане Starter.
+
+## Постоянные соединения с хабом
+
+`pro/signalr-connect@v1` открывает соединение, а следующие шаги используют его `id`. Соединение принадлежит одному VU в пределах одной итерации. В конце итерации оно автоматически освобождается; `pro/signalr-close@v1` закрывает его корректно.
+
+| Действие | Назначение |
+|---|---|
+| `pro/signalr-connect@v1` | Negotiate, WebSocket, handshake и выдача `id` |
+| `pro/signalr-send@v1` | Вызовы hub-методов без ожидания ответа |
+| `pro/signalr-invoke@v1` | Конкурентные вызовы с сопоставлением completion по invocation ID |
+| `pro/signalr-recv@v1` | Ожидание broadcasts и элементов server stream |
+| `pro/signalr-close@v1` | Close и освобождение соединения |
+
+```yaml
+steps:
+  - name: connect
+    use: pro/signalr-connect@v1
+    with:
+      url: https://staging.example.test/chat
+      access_token: "${{ env.HUB_TOKEN }}"
+      reconnect: { max_attempts: 2, delay_ms: 100 }
+    outputs: hub
+
+  - name: join
+    use: pro/signalr-send@v1
+    with:
+      id: "${{ hub.id }}"
+      send:
+        - { target: JoinRoom, arguments: ["load-test"] }
+
+  - name: two calls at once
+    use: pro/signalr-invoke@v1
+    with:
+      id: "${{ hub.id }}"
+      invoke:
+        - { target: GetSlowValue, arguments: [10] }
+        - { target: GetFastValue, arguments: [20] }
+
+  - name: broadcast
+    use: pro/signalr-send@v1
+    with:
+      id: "${{ hub.id }}"
+      send:
+        - { target: SendMessage, arguments: ["load-test", "hello"] }
+
+  - name: receive
+    use: pro/signalr-recv@v1
+    with:
+      id: "${{ hub.id }}"
+      target: ReceiveMessage
+      count: 1
+
+  - name: close
+    use: pro/signalr-close@v1
+    with:
+      id: "${{ hub.id }}"
+```
+
+Все вызовы внутри `invoke` отправляются до чтения completion. Быстрый метод может завершиться раньше медленного: результат не будет присвоен другому вызову. ID последовательно нумеруются в пределах соединения, если не задан `invocation_id`. Дубликаты ID в одном пакете отклоняются.
+
+Выход содержит `results` с `invocation_id`, `result` и `duration_ms` каждого вызова, а также полученные приложением `messages`. Batched WebSocket frames и Ping/keep-alive обрабатываются без учёта keep-alive как прикладных сообщений.
+
+## Server streaming
+
+Для streaming-метода задайте `stream: true`. Его StreamItem читаются через `pro/signalr-recv@v1` с тем же `invocation_id`:
+
+```yaml
+  - name: start updates
+    use: pro/signalr-invoke@v1
+    with:
+      id: "${{ hub.id }}"
+      invoke:
+        - { target: StreamUpdates, arguments: [3], stream: true, invocation_id: updates }
+
+  - name: read updates
+    use: pro/signalr-recv@v1
+    with:
+      id: "${{ hub.id }}"
+      invocation_id: updates
+      count: 3
+```
+
+Элементы, полученные во время завершения вызова, остаются в очереди для receive. StreamCompletion завершает вызов, StreamItem увеличивает `signalr_stream_items`.
+
+## Параметры соединения
+
+| Параметр | По умолчанию | Описание |
+|---|---|---|
+| `url` | — | HTTP(S) или WebSocket URL хаба, обязателен |
+| `access_token` | — | Токен в стандартном query-параметре `access_token` |
+| `headers` | `{}` | Заголовки negotiate и WebSocket upgrade |
+| `cookies` | — | Объект cookies или готовая строка |
+| `skip_negotiate` | `false` | Подключиться напрямую к WebSocket URL |
+| `timeout_ms` | `10000` | Таймаут всего шага |
+| `receive_timeout_ms` | `10000` | Ограниченное ожидание в `signalr-recv` |
+| `reconnect` | `{ max_attempts: 0, delay_ms: 250 }` | Число reconnect и линейная задержка |
+
+Reconnect повторяет negotiate и handshake после сбоя сокета. Ожидающие вызовы **не отправляются повторно**, чтобы не дублировать побочные эффекты хаба. Это новое соединение, а не stateful reconnect протокола Azure SignalR.
+
+Токены и cookies не попадают в метки соединений. Храните их в переменных окружения, а не прямо в YAML.
+
+## Одиночные сессии
+
+`pro/signalr@v1` сохраняет исходный цикл connect → send/invoke → receive → close в одном шаге:
+
+```yaml
+  - use: pro/signalr@v1
+    with:
+      url: https://staging.example.test/chat
+      send:
+        - { target: JoinRoom, arguments: ["load-test"] }
+      invoke:
+        - { target: SendMessage, arguments: ["load-test", "hello"] }
+      receive: { target: ReceiveMessage, count: 1, timeout_ms: 5000 }
+```
+
+Для конкурентных пакетов, streaming, reconnect, своих headers/cookies и многошаговых сценариев используйте постоянные соединения.
+
+## Метрики и thresholds
+
+| Метрика | Значение |
+|---|---|
+| `signalr_sessions` | Попытки открыть сессии |
+| `signalr_connections` | Успешные handshake |
+| `signalr_messages_sent` | Вызовы клиента |
+| `signalr_messages_received` | Вызовы сервера |
+| `signalr_invocation_ms` | Гистограмма времени от вызова до completion |
+| `signalr_stream_items` | Элементы server stream |
+| `signalr_reconnects` | Восстановленные соединения |
+| `signalr_errors` | Ошибки сессий и шагов |
+
+```yaml
+after:
+  - name: SignalR SLO
+    use: std/thresholds@v1
+    with:
+      signalr_invocation_ms: ["p95<500"]
+      signalr_errors: ["count==0"]
+      signalr_stream_items: ["count>=3"]
+```
+
+## Границы совместимости
+
+Поддерживается только JSON-протокол ASP.NET Core SignalR поверх WebSockets. MessagePack, Long Polling, Server-Sent Events и client streaming uploads не реализованы.
