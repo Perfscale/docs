@@ -53,7 +53,7 @@ Prometheus-convention samples (durations in **seconds**):
 | Counter | `<name>_total` |
 | Failure rate (`http_req_failed`, …) | `<name>_total` (invocations), `<name>_failed_total` (failures) |
 | GPU gauge (with `gpu.enabled`) | `gpu_utilization_pct`, `gpu_memory_used_mib`, `gpu_temperature_c`, `gpu_power_w` per device — on Apple Silicon also `ane_power_w`, `cpu_power_w`, `package_power_w` |
-| Run progress | `iterations_completed`, `vus` |
+| Run progress | `perfscale_iterations_completed`, `perfscale_vus` |
 | Reporter self-metrics, labeled by `reporter` | `perfscale_report_dropped_series_total`, `perfscale_report_dropped_snapshots_total`, `perfscale_report_errors_total` |
 
 Custom metrics your steps emit — gRPC latencies, DB query times,

@@ -52,7 +52,7 @@ report:
 | Счётчик | `<name>_total` |
 | Доля ошибок (`http_req_failed`, …) | `<name>_total` (вызовы), `<name>_failed_total` (ошибки) |
 | GPU-гауг (при `gpu.enabled`) | `gpu_utilization_pct`, `gpu_memory_used_mib`, `gpu_temperature_c`, `gpu_power_w` по устройствам — на Apple Silicon также `ane_power_w`, `cpu_power_w`, `package_power_w` |
-| Прогресс прогона | `iterations_completed`, `vus` |
+| Прогресс прогона | `perfscale_iterations_completed`, `perfscale_vus` |
 | Собственные метрики репортеров с лейблом `reporter` | `perfscale_report_dropped_series_total`, `perfscale_report_dropped_snapshots_total`, `perfscale_report_errors_total` |
 
 Пользовательские метрики ваших шагов — латентность gRPC, время запросов к БД,
