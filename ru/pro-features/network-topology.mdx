@@ -1,0 +1,334 @@
+---
+title: Сетевая топология
+description: Обнаружение perfscaled в Kubernetes и сетевых устройств через SNMP и LLDP
+---
+
+# Network Topology — внутренняя инструкция PerfScale Controlplane
+
+> **Internal only.** Документ предназначен для эксплуатации PerfScale Controlplane и не входит в документацию OSS-версии.
+
+## 1. Назначение
+
+Controlplane показывает топологию инфраструктуры распределённого нагрузочного тестирования:
+
+- `perfscale` — центральный control plane;
+- `perfscaled` — региональные агенты, которые запускают нагрузку;
+- коммутаторы и маршрутизаторы, через которые агенты подключены к сети;
+- связи между control plane и агентами для geo load testing;
+- регион, адрес и источник обнаружения каждого узла.
+
+Страница доступна по адресу `/admin/network` после аутентификации. Данные возвращает защищённый endpoint:
+
+```http
+GET /api/v1/network/topology
+Authorization: Bearer <user-access-token>
+```
+
+Next.js проксирует запрос из `/api/network/topology` в BFF. Сбор выполняется по запросу пользователя и при нажатии **Discover**; фонового периодического обхода сейчас нет.
+
+## 2. Источники данных
+
+Поддерживаются два независимых источника, которые можно использовать вместе:
+
+| Источник | Что обнаруживается | Транспорт |
+| --- | --- | --- |
+| Kubernetes | Pod'ы `perfscaled`, их IP, namespace, имя и регион | `kubectl get pods` |
+| SNMP + LLDP | Имя сетевого устройства и LLDP-соседи | SNMP v2c over UDP |
+
+Если ни один источник не настроен, отображается localhost-демо с control plane, сетевыми устройствами и агентами во Frankfurt, Virginia и Singapore. Демо не выполняет обращений к боевой инфраструктуре.
+
+## 3. Локация агентов из Controlplane
+
+Основным источником локации является карточка машины в Controlplane. Для каждой машины текущего workspace BFF читает из таблицы `machines`:
+
+- `region` — регион, заданный при регистрации агента;
+- `flag` — emoji флага этой локации;
+- `name`, `hostname` и `ip_address` — имя и адрес узла;
+- `id` — стабильный идентификатор связи.
+
+Эти значения отображаются на карточке `perfscaled` в topology и имеют приоритет над автодiscovery. Если тот же агент обнаружен в Kubernetes по имени или IP, дубликат не создаётся. Источник такого узла обозначается `Controlplane`. Если локация не задана, отображается `Location not set`.
+
+Kubernetes используется для дополнения списка агентами, которые ещё не зарегистрированы в текущем workspace. Настройки регионов ниже относятся только к таким автоматически обнаруженным Pod'ам.
+
+## 4. Обнаружение perfscaled в Kubernetes
+
+### 3.1. Требования
+
+На окружении процесса Controlplane BFF должны быть:
+
+1. Исполняемый файл `kubectl`, доступный через `PATH`.
+2. Доступ к Kubernetes API.
+3. Право `get` и `list` на Pod'ы во всех namespace, где запущены агенты.
+4. Label `app=perfscaled` на каждом Pod агента.
+
+Фактический запрос:
+
+```bash
+kubectl get pods -A -l app=perfscaled -o json
+```
+
+Таймаут обращения — 8 секунд. Ошибка Kubernetes не блокирует SNMP-часть ответа, а отображается в списке предупреждений.
+
+### 3.2. Включение
+
+Для запуска Controlplane внутри Kubernetes переменная `KUBERNETES_SERVICE_HOST` включает обнаружение автоматически. Для внешнего запуска или явного включения:
+
+```bash
+KUBERNETES_DISCOVERY=true
+```
+
+При внешнем запуске `kubectl` использует текущий kubeconfig и текущий context:
+
+```bash
+kubectl config current-context
+kubectl auth can-i list pods --all-namespaces
+kubectl get pods -A -l app=perfscaled -o wide
+```
+
+Для выбора отдельного окружения настройте kubeconfig процесса BFF:
+
+```bash
+KUBECONFIG=/path/to/controlplane.kubeconfig
+KUBERNETES_DISCOVERY=true
+```
+
+Не используйте личный admin-kubeconfig на постоянном окружении. Создайте отдельный ServiceAccount с read-only доступом.
+
+### 3.3. Минимальный RBAC
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: perfscale-topology-reader
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: perfscale-topology-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: perfscale-topology-reader
+subjects:
+  - kind: ServiceAccount
+    name: perfscale-controlplane
+    namespace: perfscale
+```
+
+ServiceAccount `perfscale-controlplane` должен быть назначен Deployment controlplane:
+
+```yaml
+spec:
+  template:
+    spec:
+      serviceAccountName: perfscale-controlplane
+```
+
+Если агенты находятся в нескольких кластерах, каждый кластер требует отдельного context или отдельного экземпляра сборщика. Текущая реализация за один запрос использует один `KUBECONFIG`/context.
+
+### 3.4. Регионы
+
+Controlplane читает регион из label Pod:
+
+```text
+topology.kubernetes.io/region
+```
+
+Пример манифеста:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: perfscaled-fra
+  namespace: perfscale-agents
+spec:
+  selector:
+    matchLabels:
+      app: perfscaled
+  template:
+    metadata:
+      labels:
+        app: perfscaled
+        topology.kubernetes.io/region: eu-central-1
+    spec:
+      containers:
+        - name: perfscaled
+          image: registry.perfscale.internal/perfscaled:latest
+```
+
+Для существующих Pod регион можно добавить так, но при пересоздании Pod label необходимо сохранять в Deployment:
+
+```bash
+kubectl -n perfscale-agents label pod perfscaled-fra-01 \
+  topology.kubernetes.io/region=eu-central-1
+```
+
+Если label отсутствует, в поле региона отображается `spec.nodeName`. Если и имя узла ещё не назначено — `Unknown region`.
+
+### 3.5. Данные в топологии
+
+Для каждого найденного Pod создаётся узел:
+
+- `name` — `metadata.name`;
+- `id` — `k8s-<namespace>-<pod-name>`;
+- `address` — `status.podIP`, либо `Pending`;
+- `kind` — `perfscaled`;
+- `source` — `Kubernetes`;
+- `region` — label, имя узла или `Unknown region`.
+
+Controlplane добавляет собственный узел `perfscale` и логические связи `gRPC / Distributed load` с каждым агентом. Эти линии показывают участие агента в распределённом запуске, а не результат проверки сетевой доступности.
+
+## 5. Обнаружение сети через SNMP и LLDP
+
+### 4.1. Требования
+
+На хосте или в контейнере BFF должен быть установлен `snmpwalk` из Net-SNMP. Проверка:
+
+```bash
+snmpwalk --version
+```
+
+На сетевых устройствах необходимо:
+
+- включить SNMP v2c;
+- разрешить UDP/161 от Controlplane BFF;
+- включить LLDP на интерфейсах;
+- разрешить чтение SNMP MIB-2 system и LLDP-MIB;
+- настроить read-only community с минимально необходимыми правами.
+
+### 4.2. Настройка
+
+Перечислите seed-устройства через запятую:
+
+```bash
+SNMP_TARGETS=192.168.10.1:public,192.168.10.2:public
+```
+
+Формат каждого элемента:
+
+```text
+<address>:<community>
+```
+
+Если community не указан, используется `public`:
+
+```bash
+SNMP_TARGETS=192.168.10.1
+```
+
+Community — секрет окружения. Не передавайте его в URL, frontend, логи или репозиторий. Для production используйте секреты оркестратора и отдельную read-only community.
+
+### 4.3. Запросы Controlplane
+
+Для каждого seed-устройства BFF выполняет два запроса с таймаутом 5 секунд:
+
+```bash
+snmpwalk -v2c -c '<community>' -t 2 -r 0 192.168.10.1 1.3.6.1.2.1.1.5.0
+snmpwalk -v2c -c '<community>' -t 2 -r 0 192.168.10.1 1.0.8802.1.1.2.1.4.1.1
+```
+
+Используются:
+
+- `SNMPv2-MIB::sysName.0` (`1.3.6.1.2.1.1.5.0`) — имя устройства;
+- `LLDP-MIB::lldpRemTable` (`1.0.8802.1.1.2.1.4.1.1`) — таблица удалённых LLDP-соседей;
+- `lldpRemSysName` (ветка `.9`) — имя соседа.
+
+В текущей версии seed-устройства создают узлы `switch` с источником `SNMP / LLDP`. Обнаруженные имена LLDP-соседей используются в связях. Рекурсивный обход соседей, сопоставление Chassis ID, MAC/ARP, SNMPv3 и автоматическое определение подсетей в этой реализации не выполняются.
+
+### 4.4. Проверка вручную
+
+```bash
+snmpwalk -v2c -c '<community>' -t 2 -r 0 192.168.10.1 system
+snmpwalk -v2c -c '<community>' -t 2 -r 0 192.168.10.1 1.0.8802.1.1.2.1.4.1.1
+```
+
+Проверка LLDP на самом сетевом устройстве зависит от вендора:
+
+```text
+show lldp neighbors detail
+show lldp remote-device all
+```
+
+Если `snmpwalk system` работает, а LLDP-MIB пустой, проверьте, включён ли LLDP глобально и на нужных портах и разрешён ли доступ к LLDP-MIB для SNMP view.
+
+## 6. Совместный запуск Kubernetes и SNMP
+
+Пример окружения BFF:
+
+```bash
+KUBERNETES_DISCOVERY=true
+KUBECONFIG=/var/run/secrets/perfscale/kubeconfig
+SNMP_TARGETS=192.168.10.1:${SNMP_COMMUNITY},192.168.10.2:${SNMP_COMMUNITY}
+```
+
+Controlplane объединяет результаты в одном ответе. Ошибки отдельных устройств попадают в `warnings`, а остальные узлы остаются доступными.
+
+Для связи Kubernetes-агента с конкретным физическим портом коммутатора необходим следующий этап корреляции: LLDP с сервера/узла Kubernetes либо сопоставление Pod IP → Node IP → MAC → switch port. В текущем ответе связь control plane с агентом логическая, а LLDP-показываются отдельно.
+
+## 7. Безопасность
+
+- Endpoint требует действительный пользовательский access token.
+- SNMP community хранится только в окружении BFF.
+- Используйте SNMP read-only и сетевые ACL.
+- Ограничьте доступ к странице на уровне сети и IAM организации.
+- Kubernetes ServiceAccount должен читать только Pod'ы.
+- Не записывайте ответы SNMP и kubeconfig в клиентские логи.
+- Для новых инсталляций рекомендуется заложить переход на SNMPv3: текущий адаптер реализует только SNMP v2c.
+
+## 8. Диагностика
+
+### Показывается localhost-демо
+
+Проверьте, что BFF получил хотя бы одну настройку:
+
+```bash
+KUBERNETES_DISCOVERY=true
+# и/или
+SNMP_TARGETS=192.168.10.1:<community>
+```
+
+После изменения окружения перезапустите BFF.
+
+### Kubernetes warning или нет perfscaled
+
+```bash
+which kubectl
+kubectl config current-context
+kubectl auth can-i list pods --all-namespaces
+kubectl get pods -A -l app=perfscaled -o json
+```
+
+Проверьте label `app=perfscaled`, RBAC, доступность API и таймауты. При нескольких кластерах убедитесь, что выбран нужный context.
+
+### Регион Unknown или имя Kubernetes node
+
+Добавьте `topology.kubernetes.io/region` в `spec.template.metadata.labels` Deployment агента и пересоздайте Pod.
+
+### SNMP timeout
+
+Проверьте маршрут и firewall UDP/161, затем повторите `snmpwalk` с того же хоста/контейнера, где работает BFF. Настройки `-t 2 -r 0` означают один запрос с двухсекундным ожиданием ответа; общий лимит вызова — пять секунд.
+
+### Пустая LLDP-таблица
+
+Проверьте LLDP на устройстве, SNMP view и наличие записей `lldpRemSysName` в ветке `1.0.8802.1.1.2.1.4.1.1.9`.
+
+### Проверка всего ответа
+
+```bash
+curl -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+  http://localhost:8090/api/v1/network/topology | jq
+```
+
+Основные поля ответа:
+
+- `nodes[]` — устройства и агенты;
+- `links[]` — LLDP и логические связи распределённого запуска;
+- `demo` — признак localhost-демо;
+- `discoveredAt` — время сбора;
+- `warnings[]` — ошибки отдельных источников и устройств.
