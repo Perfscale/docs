@@ -52,7 +52,7 @@ Prometheus-convention samples (durations in **seconds**):
 | Histogram (`http_req_duration`, custom trends) | `<name>{quantile="0.5"/"0.9"/"0.95"/"0.99"}`, `<name>_count`, `<name>_sum` |
 | Counter | `<name>_total` |
 | Failure rate (`http_req_failed`, …) | `<name>_total` (invocations), `<name>_failed_total` (failures) |
-| GPU gauge (with `gpu.enabled`) | `gpu_utilization_pct`, `gpu_memory_used_mib`, `gpu_temperature_c`, `gpu_power_w` per device — on Apple Silicon also `ane_power_w`, `cpu_power_w`, `package_power_w` |
+| GPU gauge (with `gpu.enabled`) | `gpu_utilization_pct`, `gpu_memory_used_mib`, `gpu_memory_total_mib`, `gpu_temperature_c`, `gpu_power_w` per device — on Apple Silicon also `ane_power_w`, `cpu_power_w`, `package_power_w` |
 | Run progress | `perfscale_iterations_completed`, `perfscale_vus` |
 | Reporter self-metrics, labeled by `reporter` | `perfscale_report_dropped_series_total`, `perfscale_report_dropped_snapshots_total`, `perfscale_report_errors_total` |
 
