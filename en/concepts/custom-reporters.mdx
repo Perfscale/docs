@@ -1,6 +1,6 @@
 ---
 title: Custom reporters
-description: Write your own end-of-run reporter as a WASM component — the perfscale:reporter@0.1.0 contract, the TypeScript SDK, build, and wiring
+description: Write a summary or opt-in tracing reporter as a WASM component — reporter contracts, TypeScript SDK, build, and wiring
 section: Concepts
 sectionOrder: 2
 order: 20
@@ -94,7 +94,33 @@ cat reports/summary.txt
 ```
 
 Files land under `with.output`; the returned summary line appears in the
-run log.
+run log. The `report@v1.steps[]` entries contain invocation/failure counts,
+rates, duration aggregates and optional raw samples.
+
+## Opt-in lifecycle tracing
+
+A `perfscale:reporter@0.2.0` component also receives only `onReport` by
+default. Enable `trace: true` when you need the exact event order for
+diagnostics:
+
+```yaml
+report:
+  reporters:
+    - use: wasm:./lifecycle.wasm
+      trace: true
+      with:
+        output: ./artifacts/lifecycle
+```
+
+The traced component receives `onStart`, `onBefore`, `onIteration`, `onStep`,
+`onStdout`, `onError` and `onAfter`, followed by `onReport`. One component
+instance is retained for the whole run, so guest state survives until the
+final callback. Events use bounded sharded queues: a slow reporter drops old
+batches instead of blocking virtual users, and the host reports the dropped
+count. Keep tracing off for summary reporters to avoid per-event costs.
+
+See the [OSS tracing reporter reference](/docs/oss/core/lifecycle-reporters)
+for payloads, event ordering and Rust/Go bindings.
 
 ## Sandbox and limits
 

@@ -28,6 +28,9 @@ report:
   interval_ms: 5000       # snapshot/flush interval, min 100 ms
   batch_size: 500         # seal a batch at this many samples
   max_cpu_percent: 90     # CPU gate; 0 disables it (Linux)
+  max_ram_percent: 0      # host RAM utilization gate; 0 disables it
+  max_disk_percent: 0     # working filesystem utilization gate; 0 disables it
+  max_network_mbps: 0     # combined host RX+TX gate in Mbit/s; 0 disables it
   max_pending: 24         # bounded queue — on overflow the OLDEST snapshot is dropped
 ```
 
@@ -49,7 +52,9 @@ Prometheus-convention samples (durations in **seconds**):
 | Histogram (`http_req_duration`, custom trends) | `<name>{quantile="0.5"/"0.9"/"0.95"/"0.99"}`, `<name>_count`, `<name>_sum` |
 | Counter | `<name>_total` |
 | Failure rate (`http_req_failed`, …) | `<name>_total` (invocations), `<name>_failed_total` (failures) |
-| GPU gauge (with `gpu.enabled`) | `gpu_utilization_pct`, `gpu_memory_used_mib`, `gpu_temperature_c`, `gpu_power_w` per device — on Apple Silicon also `ane_power_w`, `cpu_power_w`, `package_power_w` |
+| GPU gauge (with `gpu.enabled`) | `gpu_utilization_pct`, `gpu_memory_used_mib`, `gpu_memory_total_mib`, `gpu_temperature_c`, `gpu_power_w` per device — on Apple Silicon also `ane_power_w`, `cpu_power_w`, `package_power_w` |
+| Run progress | `perfscale_iterations_completed`, `perfscale_vus` |
+| Reporter self-metrics, labeled by `reporter` | `perfscale_report_dropped_series_total`, `perfscale_report_dropped_snapshots_total`, `perfscale_report_errors_total` |
 
 Custom metrics your steps emit — gRPC latencies, DB query times,
 `llm_ttft_ms`, WebSocket counters — ride along automatically; nothing to
@@ -79,6 +84,12 @@ it.**
   queues incoming snapshots — zero uploads until the machine recovers, then
   the queued points ship in order. If the generator is pinned, perfscale
   goes quiet rather than compete with the virtual users for the last cores.
+- **RAM, disk and network gates**: `max_ram_percent`, `max_disk_percent` and
+  `max_network_mbps` independently pause uploads using the same rule. They
+  measure total host memory, the working filesystem, and combined host
+  receive/transmit throughput respectively. Each defaults to `0` (disabled);
+  unavailable readings leave that gate inert. The final flush ignores all
+  resource gates.
 - The queue is **bounded** (`max_pending`, default 24): on overflow the
   OLDEST snapshot is dropped and counted in
   `perfscale_report_dropped_snapshots_total{reporter="serve"}` — newer data
