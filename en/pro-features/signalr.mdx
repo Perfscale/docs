@@ -1,0 +1,157 @@
+---
+title: SignalR
+description: Load-test ASP.NET Core SignalR hubs with persistent VU connections, concurrent invocations, broadcasts, server streaming, and reconnects
+section: Pro Features
+sectionOrder: 3
+order: 7
+---
+
+## Overview
+
+perfscale drives ASP.NET Core **SignalR** hubs over WebSockets using the JSON hub protocol. It handles negotiate, the hub handshake, invocation correlation, keep-alive messages, server streaming, and graceful close. You describe hub methods in YAML instead of framing WebSocket messages yourself.
+
+SignalR is a **paid** capability (Scale and Enterprise plans). Tests that use `pro/signalr*` actions are rejected at creation time for Starter tenants.
+
+## Persistent hub connections
+
+Use `pro/signalr-connect@v1` to open a connection and later steps to work with it. The connection is private to one VU and one iteration. It is drained at iteration end; `pro/signalr-close@v1` is the graceful path.
+
+| Action | Purpose |
+|---|---|
+| `pro/signalr-connect@v1` | Negotiate, open WebSocket, complete the hub handshake, return a connection `id` |
+| `pro/signalr-send@v1` | Send fire-and-forget hub invocations |
+| `pro/signalr-invoke@v1` | Invoke methods concurrently and correlate completions by invocation ID |
+| `pro/signalr-recv@v1` | Await targeted broadcasts and server-streaming items |
+| `pro/signalr-close@v1` | Send Close and release the connection |
+
+```yaml
+steps:
+  - name: connect
+    use: pro/signalr-connect@v1
+    with:
+      url: https://staging.example.test/chat
+      access_token: "${{ env.HUB_TOKEN }}"
+      reconnect: { max_attempts: 2, delay_ms: 100 }
+    outputs: hub
+
+  - name: join
+    use: pro/signalr-send@v1
+    with:
+      id: "${{ hub.id }}"
+      send:
+        - { target: JoinRoom, arguments: ["load-test"] }
+
+  - name: two calls at once
+    use: pro/signalr-invoke@v1
+    with:
+      id: "${{ hub.id }}"
+      invoke:
+        - { target: GetSlowValue, arguments: [10] }
+        - { target: GetFastValue, arguments: [20] }
+
+  - name: broadcast
+    use: pro/signalr-send@v1
+    with:
+      id: "${{ hub.id }}"
+      send:
+        - { target: SendMessage, arguments: ["load-test", "hello"] }
+
+  - name: receive
+    use: pro/signalr-recv@v1
+    with:
+      id: "${{ hub.id }}"
+      target: ReceiveMessage
+      count: 1
+
+  - name: close
+    use: pro/signalr-close@v1
+    with:
+      id: "${{ hub.id }}"
+```
+
+All invocations in one `invoke` batch are written before completions are read. Fast calls may finish before slow calls; results are never assigned to another invocation. IDs are sequential per connection unless `invocation_id` is supplied. Duplicate IDs in one batch are rejected.
+
+The output contains `results` with each `invocation_id`, `result`, and `duration_ms`, plus application `messages` observed during the batch. Batched WebSocket frames and Ping/keep-alive traffic are handled without counting keep-alive as application data.
+
+## Server streaming
+
+Set `stream: true` on a streaming hub method. Its StreamItem messages can be read by `pro/signalr-recv@v1` with the same `invocation_id`:
+
+```yaml
+  - name: start updates
+    use: pro/signalr-invoke@v1
+    with:
+      id: "${{ hub.id }}"
+      invoke:
+        - { target: StreamUpdates, arguments: [3], stream: true, invocation_id: updates }
+
+  - name: read updates
+    use: pro/signalr-recv@v1
+    with:
+      id: "${{ hub.id }}"
+      invocation_id: updates
+      count: 3
+```
+
+Items observed while the invocation completes remain queued for the receive step. StreamCompletion finishes the invocation; StreamItem increments `signalr_stream_items`.
+
+## Connection options
+
+| Parameter | Default | Description |
+|---|---|---|
+| `url` | — | Hub HTTP(S) or WebSocket URL, required |
+| `access_token` | — | Token sent as SignalR's `access_token` query parameter |
+| `headers` | `{}` | Headers for negotiate and WebSocket upgrade |
+| `cookies` | — | Cookie object or preformatted cookie string |
+| `skip_negotiate` | `false` | Connect directly to the WebSocket hub URL |
+| `timeout_ms` | `10000` | Whole-step timeout |
+| `receive_timeout_ms` | `10000` | Bounded wait in `signalr-recv` |
+| `reconnect` | `{ max_attempts: 0, delay_ms: 250 }` | Receive-path reconnect budget and linear delay |
+
+Reconnect repeats negotiate and the hub handshake after a socket failure. Pending invocations are **not replayed**, because that could duplicate hub side effects. This is a fresh connection, not Azure SignalR's stateful reconnect protocol.
+
+Access tokens and cookie values are not used as connection labels. Keep them in environment variables rather than inline YAML.
+
+## One-shot sessions
+
+`pro/signalr@v1` retains the original connect → send/invoke → receive → close flow in one step:
+
+```yaml
+  - use: pro/signalr@v1
+    with:
+      url: https://staging.example.test/chat
+      send:
+        - { target: JoinRoom, arguments: ["load-test"] }
+      invoke:
+        - { target: SendMessage, arguments: ["load-test", "hello"] }
+      receive: { target: ReceiveMessage, count: 1, timeout_ms: 5000 }
+```
+
+Use persistent steps for concurrent invocation batches, streaming, reconnects, custom headers/cookies, and multi-step hub workflows.
+
+## Metrics and thresholds
+
+| Metric | Meaning |
+|---|---|
+| `signalr_sessions` | Sessions attempted |
+| `signalr_connections` | Successful hub handshakes |
+| `signalr_messages_sent` | Client invocations sent |
+| `signalr_messages_received` | Server invocations received |
+| `signalr_invocation_ms` | Invocation-to-completion latency histogram |
+| `signalr_stream_items` | Server-streaming items received |
+| `signalr_reconnects` | Connections re-established after read failures |
+| `signalr_errors` | Failed sessions and steps |
+
+```yaml
+after:
+  - name: SignalR SLO
+    use: std/thresholds@v1
+    with:
+      signalr_invocation_ms: ["p95<500"]
+      signalr_errors: ["count==0"]
+      signalr_stream_items: ["count>=3"]
+```
+
+## Compatibility boundaries
+
+Only ASP.NET Core SignalR's JSON protocol over WebSockets is supported. MessagePack, Long Polling, Server-Sent Events, and client streaming uploads are not implemented.
