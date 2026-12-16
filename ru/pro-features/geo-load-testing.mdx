@@ -1,0 +1,68 @@
+---
+title: Geo Load Testing
+description: Координированный распределённый запуск нагрузки на perfscaled в нескольких регионах
+---
+
+# Geo Load Testing
+
+> **Internal only.** Документ описывает эксплуатацию PerfScale Controlplane и не входит в документацию OSS-версии.
+
+## Модель запуска
+
+При выборе нескольких машин Controlplane создаёт один `distributed_run` и отдельный task для каждого `perfscaled`. Все workers получают:
+
+- общий `runId`;
+- последовательный `workerIndex`, начиная с нуля;
+- общий `startAt`;
+- собственный `taskId` для логов и отмены.
+
+При запуске из нескольких регионов старт назначается через три секунды. Dispatchers ждут это время перед обращением к агентам, поэтому генерация нагрузки начинается согласованно. Отмена до старта не вызывает запуск worker.
+
+Регион и флаг берутся из карточки машины. Эти значения, `runId` и `workerIndex` доступны exporters для разметки метрик.
+
+## Запуск из UI
+
+В **Start Load Test** выберите сценарий, конфигурацию и машины в нужных регионах. После запуска **Open geo run** открывает `/admin/geo-runs/<id>`.
+
+Страница показывает:
+
+- общий статус, throughput, error rate и количество запросов;
+- request-weighted p50/p95/p99;
+- статус, регион и результат каждого worker;
+- ссылки на отдельные task details;
+- отмену всех активных workers.
+
+Во время выполнения страница обновляется каждые две секунды. Пока работает хотя бы один worker, запуск остаётся активным. После завершения всех workers итоговый статус — `failed` при ошибке или timeout любого worker, `cancelled` при отмене и `passed` в остальных случаях.
+
+## API
+
+```http
+POST /api/v1/test/run
+Authorization: Bearer <user-access-token>
+Content-Type: application/json
+
+{
+  "machine": ["machine-eu", "machine-us", "machine-sg"],
+  "test": "test-id",
+  "configuration": "configuration-id",
+  "transport": "sse"
+}
+```
+
+Ответ содержит `distributedRunId`, `startAt` и per-machine streams.
+
+```http
+GET /api/v1/distributed-runs/{id}
+POST /api/v1/distributed-runs/{id}/cancel
+```
+
+`result.aggregation` имеет значение `request-weighted latency approximation`: percentiles взвешиваются по числу запросов каждого worker и не являются повторным вычислением гистограммы по всем сырым samples.
+
+## Хранение
+
+Миграция `042_distributed_runs.sql` создаёт `distributed_runs` и добавляет в `tasks`:
+
+- `distributed_run_id`;
+- `worker_index`.
+
+Общая запись и все workers создаются в одной транзакции вместе с audit logs. Старые tasks без `distributed_run_id` продолжают работать как раньше.
