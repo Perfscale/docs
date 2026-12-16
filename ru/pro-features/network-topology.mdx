@@ -24,7 +24,7 @@ GET /api/v1/network/topology
 Authorization: Bearer <user-access-token>
 ```
 
-Next.js проксирует запрос из `/api/network/topology` в BFF. Сбор выполняется по запросу пользователя и при нажатии **Discover**; фонового периодического обхода сейчас нет.
+Next.js проксирует запрос из `/api/network/topology` в BFF. `perfscaled` собирает SNMP/LLDP при запуске и каждые пять минут, затем передаёт snapshot по gRPC. Controlplane сохраняет snapshots в PostgreSQL и при нажатии **Discover** объединяет данные агентов, зарегистрированных машин и Kubernetes.
 
 ## 2. Источники данных
 
@@ -33,7 +33,7 @@ Next.js проксирует запрос из `/api/network/topology` в BFF. �
 | Источник | Что обнаруживается | Транспорт |
 | --- | --- | --- |
 | Kubernetes | Pod'ы `perfscaled`, их IP, namespace, имя и регион | `kubectl get pods` |
-| SNMP + LLDP | Имя сетевого устройства и LLDP-соседи | SNMP v2c over UDP |
+| SNMP + LLDP | Имя сетевого устройства и LLDP-соседи | `perfscaled`: SNMP v2c over UDP → Controlplane: gRPC |
 
 Если ни один источник не настроен, отображается localhost-демо с control plane, сетевыми устройствами и агентами во Frankfurt, Virginia и Singapore. Демо не выполняет обращений к боевой инфраструктуре.
 
@@ -188,7 +188,7 @@ Controlplane добавляет собственный узел `perfscale` и �
 
 ### 4.1. Требования
 
-SNMP v2c-клиент встроен в Controlplane BFF и обращается к устройствам напрямую по UDP. Устанавливать Net-SNMP или `snmpwalk` на хост/в контейнер BFF не требуется.
+SNMP v2c-клиент встроен в `perfscaled` и обращается к устройствам локальной сети напрямую по UDP. Controlplane BFF не выполняет SNMP-запросы: он только принимает результаты по gRPC и координирует их отображение. Net-SNMP не требуется ни агенту, ни BFF.
 
 Для ручной диагностики `snmpwalk` из Net-SNMP входит в Docker-окружение `perfscaled` и поставляется вместе с ним. Проверка из контейнера агента:
 
@@ -199,18 +199,21 @@ snmpwalk --version
 На сетевых устройствах необходимо:
 
 - включить SNMP v2c;
-- разрешить UDP/161 от Controlplane BFF;
+- разрешить UDP/161 от соответствующего `perfscaled`;
 - включить LLDP на интерфейсах;
 - разрешить чтение SNMP MIB-2 system и LLDP-MIB;
 - настроить read-only community с минимально необходимыми правами.
 
 ### 4.2. Настройка
 
-Перечислите seed-устройства через запятую:
+Перечислите seed-устройства в окружении каждого `perfscaled` и задайте gRPC-адрес Controlplane:
 
 ```bash
 SNMP_TARGETS=192.168.10.1:public,192.168.10.2:public
+PERFSCALE_GRPC_URL=http://controlplane:8092
 ```
+
+BFF слушает gRPC на `GRPC_PORT` (по умолчанию `8092`). Для production используйте `https://` и TLS-терминацию с поддержкой HTTP/2/gRPC. Агент аутентифицирует `ReportTopology` тем же Keycloak machine token, что и heartbeat. Snapshot сохраняется только для машины из `PERFSCALE_MACHINE_ID` в tenant из токена.
 
 Формат каждого элемента:
 
@@ -224,11 +227,11 @@ SNMP_TARGETS=192.168.10.1:public,192.168.10.2:public
 SNMP_TARGETS=192.168.10.1
 ```
 
-Community — секрет окружения. Не передавайте его в URL, frontend, логи или репозиторий. Для production используйте секреты оркестратора и отдельную read-only community.
+Community — секрет окружения агента. Не передавайте его в URL, frontend, логи или репозиторий. Для production используйте секреты оркестратора и отдельную read-only community.
 
-### 4.3. Запросы Controlplane
+### 4.3. Запросы perfscaled
 
-Для каждого seed-устройства встроенный SNMP-клиент BFF выполняет GET и обход GETNEXT с общим таймаутом 5 секунд на операцию и двухсекундным ожиданием каждого UDP-ответа:
+Для каждого seed-устройства встроенный SNMP-клиент агента выполняет GET и обход GETNEXT с двухсекундным ожиданием каждого UDP-ответа:
 
 ```text
 GETNEXT 192.168.10.1:161 1.3.6.1.2.1.1.5.0
@@ -264,8 +267,15 @@ show lldp remote-device all
 Пример окружения BFF:
 
 ```bash
+GRPC_PORT=8092
 KUBERNETES_DISCOVERY=true
 KUBECONFIG=/var/run/secrets/perfscale/kubeconfig
+```
+
+Пример окружения агента:
+
+```bash
+PERFSCALE_GRPC_URL=http://controlplane:8092
 SNMP_TARGETS=192.168.10.1:${SNMP_COMMUNITY},192.168.10.2:${SNMP_COMMUNITY}
 ```
 
@@ -276,7 +286,8 @@ Controlplane объединяет результаты в одном ответ�
 ## 7. Безопасность
 
 - Endpoint требует действительный пользовательский access token.
-- SNMP community хранится только в окружении BFF.
+- SNMP community хранится только в окружении `perfscaled` и не передаётся по gRPC.
+- gRPC `ReportTopology` требует machine token с `tenant_id`; чужую машину или tenant агент изменить не может.
 - Используйте SNMP read-only и сетевые ACL.
 - Ограничьте доступ к странице на уровне сети и IAM организации.
 - Kubernetes ServiceAccount должен читать только Pod'ы.
@@ -287,15 +298,9 @@ Controlplane объединяет результаты в одном ответ�
 
 ### Показывается localhost-демо
 
-Проверьте, что BFF получил хотя бы одну настройку:
+Для localhost-демо не настраивайте discovery. Для реальных данных зарегистрируйте машину, задайте агенту `PERFSCALE_GRPC_URL` и `SNMP_TARGETS` и/или включите `KUBERNETES_DISCOVERY=true` на BFF.
 
-```bash
-KUBERNETES_DISCOVERY=true
-# и/или
-SNMP_TARGETS=192.168.10.1:<community>
-```
-
-После изменения окружения перезапустите BFF.
+После изменения окружения перезапустите соответствующий процесс. Первый snapshot агент отправляет сразу после запуска, последующие — каждые пять минут.
 
 ### Kubernetes warning или нет perfscaled
 
@@ -314,7 +319,7 @@ kubectl get pods -A -l app=perfscaled -o json
 
 ### SNMP timeout
 
-Проверьте маршрут и firewall UDP/161 от BFF, затем повторите `snmpwalk` из Docker-окружения `perfscaled`, если оно имеет доступ к той же сети. Настройки `-t 2 -r 0` означают один запрос с двухсекундным ожиданием ответа; общий лимит операции BFF — пять секунд.
+Проверьте маршрут и firewall UDP/161 от `perfscaled`, затем повторите `snmpwalk` из его Docker-окружения. Настройки `-t 2 -r 0` означают один запрос с двухсекундным ожиданием ответа. Если SNMP работает, но узлы не появляются, проверьте `PERFSCALE_GRPC_URL`, доступность TCP/8092 и логи `Network topology reported` / `Agent network topology stored`.
 
 ### Пустая LLDP-таблица
 
