@@ -26,6 +26,8 @@ Authorization: Bearer <user-access-token>
 
 Next.js проксирует запрос из `/api/network/topology` в BFF. `perfscaled` собирает SNMP/LLDP при запуске и каждые пять минут, затем передаёт snapshot по gRPC. Controlplane сохраняет snapshots в PostgreSQL и при нажатии **Discover** объединяет данные агентов, зарегистрированных машин и Kubernetes.
 
+Для немедленного сбора выберите **Collect topology** в dropdown машины на `/admin/machines` или откройте **Machine settings** на странице машины и нажмите одноимённую кнопку. Controlplane вызывает `POST /api/v1/network/topology/collect` на агенте, дожидается SNMP/LLDP-сбора и gRPC-сохранения snapshot, после чего открывает `/admin/network`. Действие доступно администратору и только для online-машины; отсутствие `SNMP_TARGETS`, `PERFSCALE_GRPC_URL` или ошибка агента отображается в toast.
+
 ## 2. Источники данных
 
 Поддерживаются два независимых источника, которые можно использовать вместе:
