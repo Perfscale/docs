@@ -11,6 +11,9 @@ docs/
       index.mdx         # overview
       installation.mdx  # installing perfscaled on a machine
       quick-start.mdx   # first test walkthrough
+    guides/
+      index.mdx         # task-oriented recipes and YAML examples
+      oss-pro-matrix.mdx # OSS vs Pro capabilities and protocols
     concepts/
       machines.mdx      # what machines are and how registration works
       tests.mdx         # test definitions and configuration
